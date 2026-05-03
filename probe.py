@@ -13,8 +13,11 @@ from __future__ import annotations
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import f1_score
+from sklearn.metrics import f1_score, accuracy_score
 from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
 
 
 class HallucinationProbe(nn.Module):
@@ -29,6 +32,7 @@ class HallucinationProbe(nn.Module):
         super().__init__()
         self._net: nn.Sequential | None = None  # built lazily in fit()
         self._scaler = StandardScaler()
+        self._clf: Pipeline | None = None
         self._threshold: float = 0.5  # tuned by fit_hyperparameters()
 
     # ------------------------------------------------------------------
@@ -79,34 +83,40 @@ class HallucinationProbe(nn.Module):
         Returns:
             ``self`` (for method chaining).
         """
-        X_scaled = self._scaler.fit_transform(X)
+        X = np.asarray(X, dtype=np.float32)
+        y = y.astype(int)
 
-        self._build_network(X_scaled.shape[1])
+        X = np.nan_to_num(X, nan=0.0, posinf=1e6, neginf=-1e6)
 
-        X_t = torch.from_numpy(X_scaled).float()
-        y_t = torch.from_numpy(y.astype(np.float32))
+        n_components = min(64, X.shape[0] - 1, X.shape[1])
+        n_components = max(1, n_components)
 
-        # Weight positive examples by neg/pos ratio to handle class imbalance.
-        n_pos = int(y.sum())
-        n_neg = len(y) - n_pos
-        pos_weight = torch.tensor([n_neg / max(n_pos, 1)], dtype=torch.float32)
-        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+        self._clf = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "pca",
+                    PCA(
+                        n_components=n_components,
+                        whiten=True,
+                        random_state=42,
+                    ),
+                ),
+                (
+                    "logreg",
+                    LogisticRegression(
+                        C=0.1,
+                        class_weight="balanced",
+                        solver="liblinear",
+                        max_iter=5000,
+                        random_state=42,
+                    ),
+                ),
+            ]
+        )
 
-        # ------------------------------------------------------------------
-        # STUDENT: Replace or extend the training loop below.
-        # ------------------------------------------------------------------
-        optimizer = torch.optim.Adam(self.parameters(), lr=1e-3)
+        self._clf.fit(X, y)
 
-        self.train()
-        for _ in range(200):
-            optimizer.zero_grad()
-            logits = self(X_t)
-            loss = criterion(logits, y_t)
-            loss.backward()
-            optimizer.step()
-        # ------------------------------------------------------------------
-
-        self.eval()
         return self
 
     def fit_hyperparameters(
@@ -133,12 +143,12 @@ class HallucinationProbe(nn.Module):
         candidates = np.unique(np.concatenate([probs, np.linspace(0.0, 1.0, 101)]))
 
         best_threshold = 0.5
-        best_f1 = -1.0
+        best_score = -1.0
         for t in candidates:
             y_pred_t = (probs >= t).astype(int)
-            score = f1_score(y_val, y_pred_t, zero_division=0)
-            if score > best_f1:
-                best_f1 = score
+            score = accuracy_score(y_val, y_pred_t)
+            if score > best_score:
+                best_score = score
                 best_threshold = float(t)
 
         self._threshold = best_threshold
@@ -169,10 +179,10 @@ class HallucinationProbe(nn.Module):
             estimated probability of the hallucinated class (label 1).
             Used to compute AUROC.
         """
-        X_scaled = self._scaler.transform(X)
-        X_t = torch.from_numpy(X_scaled).float()
-        with torch.no_grad():
-            logits = self(X_t)
-            prob_pos = torch.sigmoid(logits).numpy()
-        return np.stack([1.0 - prob_pos, prob_pos], axis=1)
+        if self._clf is None:
+            raise RuntimeError("Classifier has not been fitted yet. Call fit() first.")
 
+        X = np.asarray(X, dtype=np.float32)
+        X = np.nan_to_num(X, nan=0.0, posinf=1e6, neginf=-1e6)
+
+        return self._clf.predict_proba(X)
